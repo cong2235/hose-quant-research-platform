@@ -1,0 +1,60 @@
+services:
+  redis:
+    ports: []  # khong expose ra ngoai internet, chi dung noi bo giua cac container
+    restart: unless-stopped
+
+  timescaledb:
+    ports: []  # khong expose ra ngoai internet
+    restart: unless-stopped
+
+  backend:
+    restart: unless-stopped
+    environment:
+      CORS_ORIGINS: "*"  # chua co domain rieng, tam thoi cho phep tat ca (sieu that chat sau khi co domain)
+
+  ingestion:
+    restart: unless-stopped  # chua co broker that (Phase 6), dung replay lam nguon "realtime" tam thoi
+
+  feature-consumer:
+    restart: unless-stopped
+
+  inference-service:
+    restart: unless-stopped
+
+  bar-persister:
+    restart: unless-stopped
+
+  news-persister:
+    restart: unless-stopped
+
+  ingestion-intraday:
+    restart: unless-stopped
+
+  ingestion-dnse:
+    restart: unless-stopped
+
+  feature-consumer-15m:
+    restart: unless-stopped
+
+  inference-service-15m:
+    restart: unless-stopped
+
+  paper-trading-engine:
+    restart: unless-stopped
+
+  paper-trading-engine-3d:
+    restart: unless-stopped
+
+  scheduler:
+    restart: unless-stopped
+
+  nginx:
+    build:
+      context: .
+      dockerfile: infra/docker/frontend.Dockerfile
+    container_name: stockdata-nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    depends_on:
+      - backend

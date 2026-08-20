@@ -1,0 +1,37 @@
+# Env / secrets
+.env
+*.env.local
+*.pem
+*.csv
+infra/*.pem
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# Node / frontend
+node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Model artifacts (versioned via registry metadata, not git)
+model/registry/models/
+*.pkl
+*.txt.gz
+
+# DB / data dumps
+*.dump
+infra/scripts/backups/
+
+# Logs
+*.log
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

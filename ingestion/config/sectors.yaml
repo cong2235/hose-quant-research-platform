@@ -1,0 +1,30 @@
+# Nguon su that duy nhat: ma co phieu -> nganh.
+# Phase 9: mo rong tu 26 len ~43 ma - them ma vao 5 nganh cu (khong can retrain,
+# "sector" categorical khong doi) + 2 nganh moi "securities"/"technology" (BAT BUOC
+# retrain sau khi backfill du du lieu, vi "sector" la categorical co dinh luc train -
+# gia tri moi chua tung thay se khong duoc model nhan dien dung cho toi khi retrain).
+sectors:
+  banking:
+    name: "Ngan hang"
+    tickers: [VCB, CTG, BID, TCB, MBB, VPB, ACB, STB, EIB, LPB, SHB, HDB]
+  real_estate:
+    name: "Bat dong san"
+    tickers: [VIC, VHM, VRE, NVL, KDH, DXG, PDR, DIG]
+  steel_materials:
+    name: "Thep / Vat lieu"
+    tickers: [HPG, HSG, NKG, SMC]
+  oil_gas:
+    name: "Dau khi"
+    tickers: [GAS, PLX, PVS, PVD, BSR]
+  retail_consumer:
+    name: "Ban le / Tieu dung"
+    tickers: [MWG, PNJ, MSN, VNM, FRT, DGW, SAB]
+  securities:
+    name: "Chung khoan"
+    tickers: [SSI, VND, VCI, HCM, VIX]
+  technology:
+    name: "Cong nghe"
+    tickers: [FPT, CMG]
+
+# Nguon du lieu vnstock dung cho backfill (VCI thuong on dinh cho du lieu OHLCV lich su)
+vnstock_source: VCI

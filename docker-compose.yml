@@ -1,0 +1,332 @@
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: stockdata-redis
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  timescaledb:
+    image: timescale/timescaledb:latest-pg16
+    container_name: stockdata-timescaledb
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-stockapp}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
+      POSTGRES_DB: ${POSTGRES_DB:-stockdata}
+    volumes:
+      - timescale_data:/var/lib/postgresql/data
+      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-stockapp}"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  backend:
+    build:
+      context: .
+      dockerfile: infra/docker/backend.Dockerfile
+    container_name: stockdata-backend
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-stockapp}:${POSTGRES_PASSWORD:-changeme}@timescaledb:5432/${POSTGRES_DB:-stockdata}
+      REDIS_URL: redis://redis:6379/0
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      LLM_ROUTER_BASE_URL: ${LLM_ROUTER_BASE_URL:-}
+      LLM_ROUTER_API_KEY: ${LLM_ROUTER_API_KEY:-}
+      LLM_ROUTER_MODEL: ${LLM_ROUTER_MODEL:-}
+    ports:
+      - "8000:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+
+  ingestion:
+    build:
+      context: .
+      dockerfile: infra/docker/ingestion.Dockerfile
+    container_name: stockdata-ingestion
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-stockapp}:${POSTGRES_PASSWORD:-changeme}@timescaledb:5432/${POSTGRES_DB:-stockdata}
+      REDIS_URL: redis://redis:6379/0
+      REPLAY_SPEED: ${REPLAY_SPEED:-60}
+      # Phong ngua treo hang gio khi phat lai di qua ranh gioi cuoi tuan/nghi le
+      # (xem ghi chu trong replay_source.py::stream_bars) - da gap that voi ingestion-intraday.
+      REPLAY_MAX_SIM_GAP_SEC: ${REPLAY_MAX_SIM_GAP_SEC_DAILY:-60}
+    depends_on:
+      redis:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+    profiles: ["replay"]  # `docker compose --profile replay up` de bat replay, khong chay mac dinh
+
+  feature-consumer:
+    build:
+      context: .
+      dockerfile: infra/docker/model.Dockerfile
+    container_name: stockdata-feature-consumer
+    command: ["inference.feature_consumer"]
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-stockapp}:${POSTGRES_PASSWORD:-changeme}@timescaledb:5432/${POSTGRES_DB:-stockdata}
+      REDIS_URL: redis://redis:6379/0
+      PREDICTION_HORIZON: ${PREDICTION_HORIZON:-3d}
+    volumes:
+      - ./model/registry/models:/app/model/registry/models
+    depends_on:
+      redis:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+
+  inference-service:
+    build:
+      context: .
+      dockerfile: infra/docker/model.Dockerfile
+    container_name: stockdata-inference-service
+    command: ["inference.service"]
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-stockapp}:${POSTGRES_PASSWORD:-changeme}@timescaledb:5432/${POSTGRES_DB:-stockdata}
+      REDIS_URL: redis://redis:6379/0
+      PREDICTION_HORIZON: ${PREDICTION_HORIZON:-3d}
+    volumes:
+      - ./model/registry/models:/app/model/registry/models
+    depends_on:
+      redis:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+
+  # --- Horizon intraday (15 phut) - chay song song voi horizon 3 ngay o tren,
+  # tai dung dung 2 Dockerfile hien co (model.Dockerfile/ingestion.Dockerfile),
+  # chi khac env - xem model/features/horizons.py cho cau hinh horizon day du. ---
+
+  ingestion-intraday:
+    build:
+      context: .
+      dockerfile: infra/docker/ingestion.Dockerfile
+    container_name: stockdata-ingestion-intraday
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-stockapp}:${POSTGRES_PASSWORD:-changeme}@timescaledb:5432/${POSTGRES_DB:-stockdata}
+      REDIS_URL: redis://redis:6379/0
+      REPLAY_SPEED: ${REPLAY_SPEED_INTRADAY:-6}
+      REPLAY_INTERVAL: "1m"
+      REPLAY_WINDOW_DAYS: ${REPLAY_WINDOW_DAYS_INTRADAY:-5}
+      REPLAY_MAX_SIM_GAP_SEC: ${REPLAY_MAX_SIM_GAP_SEC:-3}
+    depends_on:
+      redis:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+    profiles: ["replay"]
+
+  # Nguon 1 phut THAT qua DNSE LightSpeed API (thay the ingestion-intraday khi san
+  # sang) - chi phat bar interval=1m (tu gop tick), KHONG thay the ingestion (nen
+  # ngay/3d, van chay tren replay). Bat bang: docker compose --profile dnse up -d
+  # ingestion-dnse (dung song song feature-consumer-15m/inference-service-15m da co).
+  ingestion-dnse:
+    build:
+      context: .
+      dockerfile: infra/docker/ingestion.Dockerfile
+    container_name: stockdata-ingestion-dnse
+    command: ["dnse"]
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-stockapp}:${POSTGRES_PASSWORD:-changeme}@timescaledb:5432/${POSTGRES_DB:-stockdata}
+      REDIS_URL: redis://redis:6379/0
+      DNSE_API_KEY: ${DNSE_API_KEY:-}
+      DNSE_API_SECRET: ${DNSE_API_SECRET:-}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+    depends_on:
+      redis:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+    profiles: ["dnse"]
+
+  feature-consumer-15m:
+    build:
+      context: .
+      dockerfile: infra/docker/model.Dockerfile
+    container_name: stockdata-feature-consumer-15m
+    command: ["inference.feature_consumer"]
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-stockapp}:${POSTGRES_PASSWORD:-changeme}@timescaledb:5432/${POSTGRES_DB:-stockdata}
+      REDIS_URL: redis://redis:6379/0
+      PREDICTION_HORIZON: "15m"
+    volumes:
+      - ./model/registry/models:/app/model/registry/models
+    depends_on:
+      redis:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+
+  inference-service-15m:
+    build:
+      context: .
+      dockerfile: infra/docker/model.Dockerfile
+    container_name: stockdata-inference-service-15m
+    command: ["inference.service"]
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-stockapp}:${POSTGRES_PASSWORD:-changeme}@timescaledb:5432/${POSTGRES_DB:-stockdata}
+      REDIS_URL: redis://redis:6379/0
+      PREDICTION_HORIZON: "15m"
+    volumes:
+      - ./model/registry/models:/app/model/registry/models
+    depends_on:
+      redis:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+
+  paper-trading-engine:
+    build:
+      context: .
+      dockerfile: infra/docker/paper-trading.Dockerfile
+    container_name: stockdata-paper-trading-engine
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-stockapp}:${POSTGRES_PASSWORD:-changeme}@timescaledb:5432/${POSTGRES_DB:-stockdata}
+      REDIS_URL: redis://redis:6379/0
+      PAPER_TRADE_HORIZON: ${PAPER_TRADE_HORIZON:-15m}
+      PAPER_TRADE_ENTRY_CONFIDENCE: ${PAPER_TRADE_ENTRY_CONFIDENCE:-0.6}
+      PAPER_TRADE_STACK_CONFIDENCE: ${PAPER_TRADE_STACK_CONFIDENCE:-0.8}
+      PAPER_TRADE_HOLD_MIN_CONFIDENCE: ${PAPER_TRADE_HOLD_MIN_CONFIDENCE:-0.4}
+      PAPER_TRADE_STARTING_CAPITAL: ${PAPER_TRADE_STARTING_CAPITAL:-100000000}
+      PAPER_TRADE_BET_FRACTION_PCT: ${PAPER_TRADE_BET_FRACTION_PCT:-0.02}
+      # 14/08: tang rieng cho 15m (bien MOI, KHONG dung chung PAPER_TRADE_MAX_HOLD_MULTIPLIER
+      # voi ban 3d o duoi) - thu nghiem cho lenh nhieu thoi gian "chin" hon truoc khi bi
+      # dong ep do het gio (15 phut x 4 = 60 phut cu -> x8 = 120 phut), muc tieu giam ty
+      # le bi cat lenh som luc gia chua kip di du xa de vuot phi (xem thao luan 14/08 ve
+      # nguyen nhan goc: khung qua ngan so voi chi phi giao dich, khong phai loi cong
+      # thuc gan nhan - da kiem tra labeling.py doi xung, khong co bias).
+      PAPER_TRADE_MAX_HOLD_MULTIPLIER: ${PAPER_TRADE_MAX_HOLD_MULTIPLIER_15M:-8}
+      # 29/07: T+2.5 pha vo horizon giao dich moi vai phut (toc do mo lenh nhanh hon
+      # toc do von ve hang nghin lan, xem paper_trading/config.py) - tat settlement that
+      # cho 15m, chi bat that o horizon khop chu ky thanh toan (vd 3d, xem service duoi).
+      PAPER_TRADE_SETTLEMENT_ENABLED: "false"
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+    depends_on:
+      redis:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+
+  # Mo phong von nho THUC TE (29/07, theo yeu cau nguoi dung): 10 trieu VND, horizon 3d
+  # (khop chu ky thanh toan T+2, settlement that KHONG tat), chi 1 vi the dong thoi (lo
+  # toi thieu 100CP o VN khien 10 trieu gan nhu khong da dang hoa duoc - da xac nhan qua
+  # gia thuc: MWG/FPT/VCB deu chiem 60-76% von 10 trieu chi voi 1 lo). Dung de theo doi
+  # TRUOC khi rot tien that, KHONG phai gop chung von voi paper-trading-engine (15m).
+  paper-trading-engine-3d:
+    build:
+      context: .
+      dockerfile: infra/docker/paper-trading.Dockerfile
+    container_name: stockdata-paper-trading-engine-3d
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-stockapp}:${POSTGRES_PASSWORD:-changeme}@timescaledb:5432/${POSTGRES_DB:-stockdata}
+      REDIS_URL: redis://redis:6379/0
+      PAPER_TRADE_HORIZON: "3d"
+      # Thu nghiem quan sat (05/08): ha rieng nguong 3d (bien MOI, KHONG dung chung
+      # PAPER_TRADE_ENTRY_CONFIDENCE voi ban 15m o duoi - neu khong se ha ca 2). Muc
+      # tin cay 3d thuc te dang quanh 33-42% (gan random 3 lop), 0.35 du thap de bat
+      # duoc du doan cao nhat moi ngay nhung van tren random - CHI de quan sat/thu
+      # thap du lieu, khong phai muc khuyen nghi cho giao dich that (xem thao luan
+      # 04-05/08 ve rui ro ep dat lenh lam sai lech danh gia chien luoc).
+      PAPER_TRADE_ENTRY_CONFIDENCE: ${PAPER_TRADE_ENTRY_CONFIDENCE_3D:-0.35}
+      PAPER_TRADE_STACK_CONFIDENCE: ${PAPER_TRADE_STACK_CONFIDENCE:-0.8}
+      PAPER_TRADE_HOLD_MIN_CONFIDENCE: ${PAPER_TRADE_HOLD_MIN_CONFIDENCE:-0.4}
+      PAPER_TRADE_STARTING_CAPITAL: "10000000"
+      # Chi 1 vi the/lan (MAX_CONCURRENT_POSITIONS ben duoi) nen dung phan lon von kha
+      # dung cho vi the do, khong phai 2% nhu ban 15m (se de hau het von nam khong).
+      PAPER_TRADE_BET_FRACTION_PCT: "0.95"
+      PAPER_TRADE_MAX_CONCURRENT_POSITIONS: "1"
+      PAPER_TRADE_MAX_HOLD_MULTIPLIER: ${PAPER_TRADE_MAX_HOLD_MULTIPLIER:-4}
+      # Ty le tuong duong ~1% von (giong ty le 1tr/100tr cua ban 15m).
+      PAPER_TRADE_MAX_DAILY_LOSS_VND: "100000"
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+    depends_on:
+      redis:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+
+  bar-persister:
+    build:
+      context: .
+      dockerfile: infra/docker/model.Dockerfile
+    container_name: stockdata-bar-persister
+    entrypoint: ["python", "-m"]
+    command: ["streaming.consumers.bar_persister"]
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-stockapp}:${POSTGRES_PASSWORD:-changeme}@timescaledb:5432/${POSTGRES_DB:-stockdata}
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      redis:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+
+  news-persister:
+    build:
+      context: .
+      dockerfile: infra/docker/model.Dockerfile
+    container_name: stockdata-news-persister
+    entrypoint: ["python", "-m"]
+    command: ["streaming.consumers.news_persister"]
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-stockapp}:${POSTGRES_PASSWORD:-changeme}@timescaledb:5432/${POSTGRES_DB:-stockdata}
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      redis:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+
+  scheduler:
+    build:
+      context: .
+      dockerfile: infra/docker/scheduler.Dockerfile
+    container_name: stockdata-scheduler
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-stockapp}:${POSTGRES_PASSWORD:-changeme}@timescaledb:5432/${POSTGRES_DB:-stockdata}
+      REDIS_URL: redis://redis:6379/0
+      # BAT BUOC: WORKDIR cua scheduler.Dockerfile la /app/scheduler (khac /app/model
+      # cua model.Dockerfile) - neu thieu bien nay, retrain_job se luu artifact vao
+      # duong dan tuong doi "model/registry/models/..." tinh tu /app/scheduler, TUC
+      # LA NGOAI volume mount ben duoi -> champion moi promote se KHONG the load duoc
+      # o feature-consumer/inference-service (da xay ra that, gay crash-loop production).
+      MODEL_REGISTRY_PATH: /app/model/registry/models
+      RETRAIN_MIN_IMPROVEMENT: ${RETRAIN_MIN_IMPROVEMENT:-0.02}
+      # Phase E2: cung ly do/pattern nhu MODEL_REGISTRY_PATH o tren - duong dan tuyet
+      # doi, khop voi volume mount ben duoi. Cac bien LLM_ROUTER_* chi dung khi chay thu
+      # cong `docker exec ... python -m training.sentiment_labeling` (khong phai job
+      # lien tuc), nhung khai bao san o day de khong phai sua compose moi lan chay -
+      # dung router API tuong thich OpenAI (khong phai Anthropic that, xem ghi chu
+      # sentiment_labeling.py ve ly do: AWS Bedrock/Anthropic API deu chua dung duoc).
+      SENTIMENT_MODEL_PATH: /app/model/registry/sentiment/sentiment_clf.joblib
+      LLM_ROUTER_BASE_URL: ${LLM_ROUTER_BASE_URL:-}
+      LLM_ROUTER_API_KEY: ${LLM_ROUTER_API_KEY:-}
+      LLM_ROUTER_MODEL: ${LLM_ROUTER_MODEL:-}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      ALERT_MIN_ACCURACY_DROP_PCT: ${ALERT_MIN_ACCURACY_DROP_PCT:-0.10}
+      ALERT_LOOKBACK_DAYS: ${ALERT_LOOKBACK_DAYS:-3}
+    volumes:
+      - ./model/registry/models:/app/model/registry/models
+      - ./model/registry/sentiment:/app/model/registry/sentiment
+    depends_on:
+      redis:
+        condition: service_healthy
+      timescaledb:
+        condition: service_healthy
+
+volumes:
+  redis_data:
+  timescale_data:
